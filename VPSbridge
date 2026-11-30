@@ -1,4 +1,8 @@
---Auto Delivery
+--[[
+  Eldorado Chatbot <-> Roblox Bloodlines ServerList Sync Script (Read-Only)
+  หน้าที่: อ่านรายการเซิร์ฟเวอร์จาก UI ส่งขึ้น VPS ทุกๆ 15 วินาที (รองรับรันพร้อมกันหลายคน)
+--]]
+
 local HttpService = game:GetService("HttpService")
 local Players = game:GetService("Players")
 
@@ -13,7 +17,15 @@ local env = (getgenv and getgenv()) or _G
 env.__ELDORADO_BRIDGE_RUN_ID = (env.__ELDORADO_BRIDGE_RUN_ID or 0) + 1
 local currentRunId = env.__ELDORADO_BRIDGE_RUN_ID
 
-local function postServers(servers)
+local function getSourceId()
+    local lp = Players.LocalPlayer
+    if lp and lp.UserId then
+        return "rbx_" .. tostring(lp.UserId)
+    end
+    return "rbx_run_" .. tostring(currentRunId)
+end
+
+local function postServers(servers, isFiltered)
     local headers = {
         ["Content-Type"] = "application/json"
     }
@@ -25,7 +37,11 @@ local function postServers(servers)
         Url = BRIDGE_URL .. "/api/roblox/servers",
         Method = "POST",
         Headers = headers,
-        Body = HttpService:JSONEncode({ servers = servers })
+        Body = HttpService:JSONEncode({
+            sourceId = getSourceId(),
+            filtered = isFiltered == true,
+            servers = servers
+        })
     }
     local ok, res = pcall(httpRequest, req)
     if not ok or not res then
@@ -57,24 +73,40 @@ local function isUuidLike(str)
     return type(str) == "string" and str:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
 end
 
-local function getServerListContainer()
+local function getServerListMainFrame()
     local lp = Players.LocalPlayer
     local pg = lp and lp:FindFirstChild("PlayerGui")
     local clientGui = pg and pg:FindFirstChild("ClientGui")
     local mainframe = clientGui and clientGui:FindFirstChild("Mainframe")
     local rest = mainframe and mainframe:FindFirstChild("Rest")
     local serverList = rest and rest:FindFirstChild("ServerList")
-    local mainFrame = serverList and serverList:FindFirstChild("MainFrame")
-    local scrolling = mainFrame and mainFrame:FindFirstChild("ScrollingFrame")
-    return scrolling and scrolling:FindFirstChild("Frame")
+    return serverList and serverList:FindFirstChild("MainFrame")
+end
+
+local function hasActiveSearchBox(mainFrame)
+    if not mainFrame then return false end
+    for _, desc in ipairs(mainFrame:GetDescendants()) do
+        if desc:IsA("TextBox") then
+            local txt = trim(desc.Text)
+            local ph = trim(desc.PlaceholderText or "")
+            local low = txt:lower()
+            if txt ~= "" and txt ~= ph and low ~= "search" and low ~= "search..." and low ~= "region" and low ~= "filter" and low ~= "server name" and low ~= "server" then
+                return true
+            end
+        end
+    end
+    return false
 end
 
 local function getActiveBloodlinesServers()
-    local container = getServerListContainer()
+    local mainFrame = getServerListMainFrame()
+    local scrolling = mainFrame and mainFrame:FindFirstChild("ScrollingFrame")
+    local container = scrolling and scrolling:FindFirstChild("Frame")
     if not container then
-        return nil, "ไม่พบ UI ServerList (รอโหลดเกมหรือเปิดหน้า ServerList)"
+        return nil, "ไม่พบ UI ServerList (รอโหลดเกมหรือเปิดหน้า ServerList)", false
     end
 
+    local isFiltered = hasActiveSearchBox(mainFrame)
     local servers = {}
     for _, child in ipairs(container:GetChildren()) do
         if child:IsA("GuiObject") then
@@ -82,7 +114,12 @@ local function getActiveBloodlinesServers()
             local regionChild = child:FindFirstChild("ServerRegion")
             local ageChild = child:FindFirstChild("ServerAge")
 
-            local isValidRow = isUuidLike(child.Name) or (child.Name ~= "Template" and child.Name ~= "Sample" and child.Visible ~= false)
+            local uuidRow = isUuidLike(child.Name)
+            if uuidRow and child.Visible == false then
+                isFiltered = true
+            end
+
+            local isValidRow = uuidRow or (child.Name ~= "Template" and child.Name ~= "Sample" and child.Visible ~= false)
             if nameChild and regionChild and isValidRow then
                 local sName = trim(readUiText(nameChild):gsub("[\r\n]+", " "))
                 local rawRegionText = readUiText(regionChild)
@@ -107,14 +144,14 @@ local function getActiveBloodlinesServers()
         end
     end
 
-    return servers, nil
+    return servers, nil, isFiltered
 end
 
 task.spawn(function()
     local lastWarnAt = 0
     while env.__ELDORADO_BRIDGE_RUN_ID == currentRunId do
         local ok, err = pcall(function()
-            local list, uiErr = getActiveBloodlinesServers()
+            local list, uiErr, isFiltered = getActiveBloodlinesServers()
             if not list then
                 if os.clock() - lastWarnAt > 30 then
                     lastWarnAt = os.clock()
@@ -131,7 +168,7 @@ task.spawn(function()
                 return
             end
 
-            local sentOk, sendErr = postServers(list)
+            local sentOk, sendErr = postServers(list, isFiltered)
             if not sentOk then
                 warn("[EldoradoBridge] ส่งข้อมูลไม่สำเร็จ:", sendErr)
             end
@@ -142,3 +179,4 @@ task.spawn(function()
         task.wait(SERVER_SYNC_INTERVAL)
     end
 end)
+print("VPS bridge Success")
