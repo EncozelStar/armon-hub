@@ -1,0 +1,144 @@
+--Auto Delivery
+local HttpService = game:GetService("HttpService")
+local Players = game:GetService("Players")
+
+local BRIDGE_URL = "http://43.255.241.29:3847"
+local BRIDGE_KEY = "Niger_Gloope"
+local SERVER_SYNC_INTERVAL = 15
+
+local httpRequest = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
+assert(httpRequest, "[EldoradoBridge] Executor นี้ไม่รองรับ HTTP request()")
+
+local env = (getgenv and getgenv()) or _G
+env.__ELDORADO_BRIDGE_RUN_ID = (env.__ELDORADO_BRIDGE_RUN_ID or 0) + 1
+local currentRunId = env.__ELDORADO_BRIDGE_RUN_ID
+
+local function postServers(servers)
+    local headers = {
+        ["Content-Type"] = "application/json"
+    }
+    if BRIDGE_KEY and BRIDGE_KEY ~= "" then
+        headers["x-bridge-key"] = BRIDGE_KEY
+    end
+
+    local req = {
+        Url = BRIDGE_URL .. "/api/roblox/servers",
+        Method = "POST",
+        Headers = headers,
+        Body = HttpService:JSONEncode({ servers = servers })
+    }
+    local ok, res = pcall(httpRequest, req)
+    if not ok or not res then
+        return false, "Request failed (ตรวจสอบ Port 3847 / Firewall บน VPS)"
+    end
+    if res.StatusCode < 200 or res.StatusCode >= 300 then
+        return false, "HTTP " .. tostring(res.StatusCode) .. " " .. tostring(res.Body or "")
+    end
+    return true, nil
+end
+
+local function readUiText(inst)
+    if not inst then return "" end
+    if inst:IsA("TextLabel") or inst:IsA("TextButton") or inst:IsA("TextBox") then
+        return tostring(inst.Text or "")
+    end
+    if inst:IsA("StringValue") then
+        return tostring(inst.Value or "")
+    end
+    local nested = inst:FindFirstChildWhichIsA("TextLabel", true) or inst:FindFirstChildWhichIsA("TextButton", true)
+    return nested and tostring(nested.Text or "") or ""
+end
+
+local function trim(s)
+    return (tostring(s or ""):gsub("^%s*(.-)%s*$", "%1"))
+end
+
+local function isUuidLike(str)
+    return type(str) == "string" and str:match("^%x+%-%x+%-%x+%-%x+%-%x+$") ~= nil
+end
+
+local function getServerListContainer()
+    local lp = Players.LocalPlayer
+    local pg = lp and lp:FindFirstChild("PlayerGui")
+    local clientGui = pg and pg:FindFirstChild("ClientGui")
+    local mainframe = clientGui and clientGui:FindFirstChild("Mainframe")
+    local rest = mainframe and mainframe:FindFirstChild("Rest")
+    local serverList = rest and rest:FindFirstChild("ServerList")
+    local mainFrame = serverList and serverList:FindFirstChild("MainFrame")
+    local scrolling = mainFrame and mainFrame:FindFirstChild("ScrollingFrame")
+    return scrolling and scrolling:FindFirstChild("Frame")
+end
+
+local function getActiveBloodlinesServers()
+    local container = getServerListContainer()
+    if not container then
+        return nil, "ไม่พบ UI ServerList (รอโหลดเกมหรือเปิดหน้า ServerList)"
+    end
+
+    local servers = {}
+    for _, child in ipairs(container:GetChildren()) do
+        if child:IsA("GuiObject") then
+            local nameChild = child:FindFirstChild("ServerName")
+            local regionChild = child:FindFirstChild("ServerRegion")
+            local ageChild = child:FindFirstChild("ServerAge")
+
+            local isValidRow = isUuidLike(child.Name) or (child.Name ~= "Template" and child.Name ~= "Sample" and child.Visible ~= false)
+            if nameChild and regionChild and isValidRow then
+                local sName = trim(readUiText(nameChild):gsub("[\r\n]+", " "))
+                local rawRegionText = readUiText(regionChild)
+                local pCount, pMax = rawRegionText:match("(%d+)%s*/%s*(%d+)")
+                local cleanRegion = rawRegionText:gsub("[\r\n]+", " ")
+                cleanRegion = cleanRegion:gsub("%s*[%[(]%s*%d+%s*/%s*%d+%s*[%]%)]%s*$", "")
+                cleanRegion = cleanRegion:gsub("%s*%d+%s*/%s*%d+%s*$", "")
+                cleanRegion = trim(cleanRegion)
+                local sAge = trim(readUiText(ageChild):gsub("[\r\n]+", " "))
+
+                if sName ~= "" and sName ~= "ServerName" and sName ~= "Label" then
+                    table.insert(servers, {
+                        serverName = sName,
+                        region = (cleanRegion ~= "" and cleanRegion ~= "ServerRegion") and cleanRegion or "Unknown",
+                        serverAge = sAge,
+                        players = tonumber(pCount) or 0,
+                        maxPlayers = tonumber(pMax) or 0,
+                        jobId = child.Name
+                    })
+                end
+            end
+        end
+    end
+
+    return servers, nil
+end
+
+task.spawn(function()
+    local lastWarnAt = 0
+    while env.__ELDORADO_BRIDGE_RUN_ID == currentRunId do
+        local ok, err = pcall(function()
+            local list, uiErr = getActiveBloodlinesServers()
+            if not list then
+                if os.clock() - lastWarnAt > 30 then
+                    lastWarnAt = os.clock()
+                    warn("[EldoradoBridge] " .. tostring(uiErr))
+                end
+                return
+            end
+
+            if #list == 0 then
+                if os.clock() - lastWarnAt > 30 then
+                    lastWarnAt = os.clock()
+                    warn("[EldoradoBridge] พบ ServerList แล้วแต่ยังไม่มีรายการ (0 เซิร์ฟเวอร์) - ให้เปิดหน้า ServerList ในเกมไว้")
+                end
+                return
+            end
+
+            local sentOk, sendErr = postServers(list)
+            if not sentOk then
+                warn("[EldoradoBridge] ส่งข้อมูลไม่สำเร็จ:", sendErr)
+            end
+        end)
+        if not ok then
+            warn("[EldoradoBridge] Sync Error:", err)
+        end
+        task.wait(SERVER_SYNC_INTERVAL)
+    end
+end)
